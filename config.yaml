@@ -1,0 +1,42 @@
+# Stock advisor settings. Edit and push; the next daily run picks them up.
+
+# How much money you are thinking of investing (USD). Used only to show dollar amounts.
+capital: 1000
+
+# low | medium | high  -- how much risk you are comfortable with.
+risk_level: low
+
+# The yardstick: every call is "will this stock beat this index over the next month?"
+benchmark: SPY
+
+universe:
+  - AAPL
+  - MSFT
+  - NVDA
+  - AMZN
+  - GOOGL
+  - META
+  - AVGO
+  - ORCL
+  - JPM
+  - V
+  - MA
+  - BRK-B
+  - JNJ
+  - UNH
+  - LLY
+  - ABBV
+  - MRK
+  - XOM
+  - CVX
+  - PG
+  - KO
+  - PEP
+  - COST
+  - WMT
+  - HD
+  - MCD
+  - CAT
+  - HON
+  - NEE
+  - LIN
