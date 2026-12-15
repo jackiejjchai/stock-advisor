@@ -9,6 +9,8 @@ import pandas as pd
 from advisor.pipeline import HORIZON
 from advisor.signals import SIGNALS
 
+SMALL_WEIGHT = 0.05  # below this a signal moves confidence by about 1 point: not meaningful
+
 SIGNAL_INFO = {
     "trend": ("Trend", "price is above its 50- and 200-day averages"),
     "momentum": ("Momentum", "price rose over the last 3–12 months"),
@@ -22,12 +24,13 @@ SIGNAL_INFO = {
 
 # ---------------------------------------------------------------- numbers
 
-def scoreboard(preds: pd.DataFrame) -> dict:
+def scoreboard(preds: pd.DataFrame, live_since: str | None = None) -> dict:
     g = preds[preds["label"].notna()].copy()
     out = {"n_graded": int(len(g)), "hit_rate_invest": None, "hit_rate_all": None,
            "n_invest": 0, "invest_vs_spy": None, "recent_hit_rate_invest": None,
            "n_recent_invest": 0, "calibration": [], "cumulative": [], "skill": None,
-           "top3_hit": None, "top3_vs_spy": None}
+           "top3_hit": None, "top3_typical": None, "n_live_graded": 0,
+           "live_top3_hit": None}
     if g.empty:
         return out
     # Skill vs a coin flip: 1 - (model log-loss / log-loss of always saying 50%). 0 = no skill.
@@ -58,17 +61,25 @@ def scoreboard(preds: pd.DataFrame) -> dict:
     top3 = (g.sort_values(["date", "proba"], ascending=[True, False], kind="stable")
             .groupby("date").head(3))
     out["top3_hit"] = float(top3["label"].mean())
-    out["top3_vs_spy"] = float(top3["fwd_rel_return"].mean())
+    cohort = top3.groupby("date")["fwd_rel_return"].mean()  # one month's extra return per start day
+    out["top3_typical"] = float(cohort.median())
 
-    # Non-overlapping monthly rebalance: every HORIZON-th graded day, hold that day's
-    # top 3 (equal weight) for a month and compound the extra return over the index.
-    dates = sorted(g["date"].unique())[::HORIZON]
-    level, series = 1.0, []
-    for d in dates:
-        day = top3[top3["date"] == d]
-        level *= 1 + float(day["fwd_rel_return"].mean())
-        series.append({"date": pd.Timestamp(d).date().isoformat(), "value": level - 1,
-                       "picks": list(day["ticker"])})
+    if live_since is not None:
+        live = g[g["date"] > pd.Timestamp(live_since)]
+        out["n_live_graded"] = int(len(live))
+        lt = top3[top3["date"] > pd.Timestamp(live_since)]
+        out["live_top3_hit"] = float(lt["label"].mean()) if len(lt) else None
+
+    # Money split into HORIZON equal slices, each rebalanced into the top 3 once a month on a
+    # different day, so the result does not hinge on which start day was picked.
+    # Each slice compounds its months; the curve is the average slice, marked at month start.
+    days = list(cohort.index)
+    levels = np.ones(HORIZON)
+    series = []
+    for k, d in enumerate(days):
+        levels[k % HORIZON] *= 1 + cohort[d]
+        series.append({"date": pd.Timestamp(d).date().isoformat(), "value": float(levels.mean() - 1),
+                       "picks": list(top3.loc[top3["date"] == d, "ticker"])})
     out["cumulative"] = series
     return out
 
@@ -143,14 +154,15 @@ def _fmt(v, fmt):
 
 def _weight_bars(weights: dict) -> str:
     vals = np.array(list(weights.values()))
-    m = max(np.abs(vals).max(), 1e-9)
+    m = max(np.abs(vals).max(), 0.25)  # fixed floor so tiny weights draw as tiny bars
     rows = []
     for s, w in sorted(weights.items(), key=lambda kv: -kv[1]):
         name, desc = SIGNAL_INFO[s]
         pct = abs(w) / m * 50
         side = "pos" if w >= 0 else "neg"
         style = f"left:50%;width:{pct:.1f}%" if w >= 0 else f"left:{50 - pct:.1f}%;width:{pct:.1f}%"
-        verdict = "helps" if w > 0.02 else "hurts" if w < -0.02 else "no clear effect"
+        verdict = ("too small to matter" if abs(w) < SMALL_WEIGHT
+                   else "helps" if w > 0 else "hurts")
         rows.append(
             f'<div class="wrow" title="{escape(desc)}"><div class="wname">{escape(name)}'
             f'<span class="sub">{escape(desc)}</span></div>'
@@ -169,7 +181,7 @@ def render(cfg: dict, prices: pd.DataFrame, state_dir: Path, out_path: Path) -> 
     model = json.loads((state_dir / "model.json").read_text())
     whist = pd.read_csv(state_dir / "weights_history.csv")
     weights = dict(zip(SIGNALS, model["weights"]))
-    sb = scoreboard(preds)
+    sb = scoreboard(preds, latest.get("live_since"))
     risk, capital = cfg["risk"], cfg["capital"]
 
     today = preds[preds["date"] == preds["date"].max()].sort_values("proba", ascending=False)
@@ -211,7 +223,8 @@ def render(cfg: dict, prices: pd.DataFrame, state_dir: Path, out_path: Path) -> 
     for _, r in today.iterrows():
         contrib = {s: weights[s] * r[s] for s in SIGNALS}
         top = sorted(contrib.items(), key=lambda kv: -abs(kv[1]))[:3]
-        drivers = " ".join(
+        drivers = '<span class="why">no strong signal</span>' if max(
+            abs(c) for _, c in top) < SMALL_WEIGHT else " ".join(
             f'<span class="drv {"up" if c > 0 else "down"}" title="{escape(SIGNAL_INFO[s][1])}">'
             f'{"▲" if c > 0 else "▼"} {escape(SIGNAL_INFO[s][0])}</span>' for s, c in top)
         badge = ('<span class="badge inv">✓ Invest</span>' if r["call"] == "Invest"
@@ -234,15 +247,15 @@ def render(cfg: dict, prices: pd.DataFrame, state_dir: Path, out_path: Path) -> 
              f'skill score {_pct(skill, True, 2)} (0% = coin flip)'),
         tile("Invest calls that beat the index", _pct(sb["hit_rate_invest"]),
              f'{sb["n_invest"]:,} graded calls · a random stock: {_pct(sb["hit_rate_all"])}'),
-        tile("Same, last 3 months", _pct(sb["recent_hit_rate_invest"]),
-             f'{sb["n_recent_invest"]:,} calls — is it learning?'),
-        tile("Average extra return per pick", _pct(sb["invest_vs_spy"], True, 1),
-             "over one month, versus the index"),
         tile("Model's top 3 each day beat the index", _pct(sb["top3_hit"]),
-             f'average {_pct(sb["top3_vs_spy"], True, 1)} a month vs the index, before risk rules'),
-        tile("Top 3 vs index, rebalanced monthly", _pct(cum[-1]["value"], True) if cum else "–",
-             f'over {len(cum)} months of replay + live calls'),
+             f'typical month {_pct(sb["top3_typical"], True, 1)} vs the index, before risk rules'),
+        tile("Top 3 vs index, all months so far", _pct(cum[-1]["value"], True) if cum else "–",
+             "averaged over every possible rebalancing day"),
+        tile("Live calls (not replay)", f'{sb["n_live_graded"]:,}',
+             (f'graded so far · top 3 beat the index {_pct(sb["live_top3_hit"])}'
+              if sb["n_live_graded"] else "graded so far — the first arrive a month after launch")),
     ])
+    cum = cum[::5] + ([cum[-1]] if cum and len(cum) % 5 != 1 else [])
     cum_chart = _line_chart([(c["date"], c["value"]) for c in cum],
                             title="Cumulative extra return of the model's monthly top 3 vs the index",
                             fmt="pct", extra_tip=[", ".join(c["picks"]) for c in cum])
@@ -368,7 +381,9 @@ PAGE = """<!DOCTYPE html>
   <h2>Track record</h2>
   <p class="lead">Every call is checked one month later against what really happened.
   These numbers come from {n_graded} graded calls, including a replay of the past 3 years
-  where the model only saw data available on each day.</p>
+  where the model only saw data available on each day. Caution: the replay uses today's 30
+  large companies, which we already know did well, so replay numbers look better than real life
+  would have. Trust the live numbers more as they build up.</p>
   <div class="tiles">{tiles}</div>
   <h4>If you had bought the model's top 3 each month (ignoring your risk rules): extra return
   versus just holding the index</h4>

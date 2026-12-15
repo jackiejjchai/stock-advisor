@@ -3,5 +3,6 @@
  "allocation": {
   "index": 1000.0,
   "picks": {}
- }
+ },
+ "live_since": "2026-12-14"
 }

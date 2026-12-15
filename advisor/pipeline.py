@@ -17,6 +17,7 @@ from advisor.signals import MIN_HISTORY, SIGNALS, compute_signals
 
 HORIZON = 20          # trading days (~1 month)
 BACKFILL_DAYS = 756   # ~3 years of replay on first run
+GRACE_DAYS = 10      # wait this many extra trading days for a missing price before giving up
 LEARNING_RATE = 0.005  # slow: faster rates chased last month's winners and were overconfident
 PRED_COLS = ["date", "ticker", *SIGNALS, "vol_63", "proba", "call", "reason",
              "outcome_date", "fwd_rel_return", "label"]
@@ -37,7 +38,11 @@ def _load(state_dir: Path):
 
 
 def _grade(rows: list[dict], prices: pd.DataFrame, d_i: int, benchmark: str) -> list[dict]:
-    """Grade every pending row whose outcome day (date + HORIZON trading days) is <= day d_i."""
+    """Grade pending rows whose outcome day (date + HORIZON trading days) is <= day d_i.
+
+    If a price is missing (ticker not downloaded today, or Yahoo is late), the row stays
+    pending and is retried on later runs; after GRACE_DAYS more trading days it is closed
+    with no label. Only rows with a real label are returned for learning."""
     idx = prices.index
     graded = []
     for r in rows:
@@ -48,13 +53,16 @@ def _grade(rows: list[dict], prices: pd.DataFrame, d_i: int, benchmark: str) -> 
             pos = r["_pos"] = int(idx.get_indexer([r["date"]])[0])
         if pos < 0 or pos + HORIZON > d_i:
             continue
-        p0, p1 = prices.iloc[pos], prices.iloc[pos + HORIZON]
-        rel = (p1[r["ticker"]] / p0[r["ticker"]] - 1) - (p1[benchmark] / p0[benchmark] - 1)
-        r["graded"] = True
-        r["outcome_date"] = idx[pos + HORIZON]
-        r["fwd_rel_return"] = float(rel) if np.isfinite(rel) else np.nan
-        r["label"] = float(rel > 0) if np.isfinite(rel) else np.nan
-        graded.append(r)
+        rel = np.nan
+        if r["ticker"] in prices.columns:
+            p0, p1 = prices.iloc[pos], prices.iloc[pos + HORIZON]
+            rel = (p1[r["ticker"]] / p0[r["ticker"]] - 1) - (p1[benchmark] / p0[benchmark] - 1)
+        if np.isfinite(rel):
+            r.update(graded=True, outcome_date=idx[pos + HORIZON], fwd_rel_return=float(rel),
+                     label=float(rel > 0))
+            graded.append(r)
+        elif pos + HORIZON + GRACE_DAYS <= d_i:
+            r.update(graded=True, outcome_date=idx[pos + HORIZON])  # gave up: no label
     return graded
 
 
@@ -87,8 +95,7 @@ def run(prices: pd.DataFrame, cfg: dict, state_dir: Path, start=None) -> None:
         d = idx[d_i]
         # 1) grade calls whose month is up, and learn from them
         graded = _grade(pending, prices, d_i, bench)
-        if graded:
-            pending = [r for r in pending if not r["graded"]]
+        pending = [r for r in pending if not r["graded"]]
         if graded:
             X = np.array([[g[s] for s in SIGNALS] for g in graded], dtype=float)
             y = np.array([g["label"] for g in graded], dtype=float)
@@ -110,13 +117,18 @@ def run(prices: pd.DataFrame, cfg: dict, state_dir: Path, start=None) -> None:
         latest = {"date": d.date().isoformat(), "allocation": alloc}
 
     out = pd.DataFrame(rows).drop(columns=["graded", "_pos"], errors="ignore")[PRED_COLS]
-    out.to_csv(state_dir / "predictions.csv", index=False, date_format="%Y-%m-%d")
+    out.to_csv(state_dir / "predictions.csv", index=False, date_format="%Y-%m-%d",
+               lineterminator="\n")
     (state_dir / "model.json").write_text(json.dumps(model.to_dict(), indent=1))
     if new_weights:
         weights = pd.concat([weights, pd.DataFrame(new_weights)], ignore_index=True)
-    weights.to_csv(state_dir / "weights_history.csv", index=False)
+    weights.to_csv(state_dir / "weights_history.csv", index=False, lineterminator="\n")
     if latest:
-        (state_dir / "latest.json").write_text(json.dumps(latest, indent=1))
+        lf = state_dir / "latest.json"
+        # live_since: the last replayed day; every call after it was made live, day by day
+        prev = json.loads(lf.read_text()) if lf.exists() else {}
+        latest["live_since"] = prev.get("live_since", latest["date"])
+        lf.write_text(json.dumps(latest, indent=1))
 
 
 def main() -> int:

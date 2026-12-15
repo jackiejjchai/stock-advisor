@@ -83,3 +83,44 @@ def test_pipeline_uses_slow_learning_rate(prices, cfg, tmp_path):
     from advisor.pipeline import LEARNING_RATE
     run(prices, cfg, tmp_path)
     assert json.loads((tmp_path / "model.json").read_text())["lr0"] == LEARNING_RATE == 0.005
+
+
+def test_ticker_dropped_from_prices_does_not_crash(prices, cfg, tmp_path):
+    run(prices.iloc[:590], cfg, tmp_path)
+    run(prices.drop(columns=["AAA"]), cfg, tmp_path)  # e.g. a download failure today
+    preds = _read(tmp_path)
+    aaa = preds[preds["ticker"] == "AAA"]
+    # AAA's last calls are still waiting to be graded, not thrown away
+    assert aaa["outcome_date"].isna().sum() > 0
+
+
+def test_ticker_gone_for_good_is_given_up_after_grace(prices, cfg, tmp_path):
+    from advisor.pipeline import GRACE_DAYS
+    run(prices.iloc[:550], cfg, tmp_path)
+    run(prices.drop(columns=["AAA"]), cfg, tmp_path)  # 50 days later
+    preds = _read(tmp_path)
+    aaa = preds[preds["ticker"] == "AAA"]
+    was_pending = aaa["date"] > prices.index[549 - HORIZON]
+    old = aaa[was_pending & (aaa["date"] <= prices.index[599 - HORIZON - GRACE_DAYS])]
+    assert len(old) > 0
+    assert old["outcome_date"].notna().all() and old["label"].isna().all()
+    recent = aaa[aaa["date"] > prices.index[599 - HORIZON - GRACE_DAYS]]
+    assert recent["outcome_date"].isna().all()
+
+
+def test_gap_on_outcome_day_is_regraded_later(prices, cfg, tmp_path):
+    p = prices.iloc[:580].copy()
+    p.iloc[-1, p.columns.get_loc("BBB")] = np.nan  # Yahoo is late with BBB today
+    run(p, cfg, tmp_path)
+    run(prices, cfg, tmp_path)
+    preds = _read(tmp_path)
+    row = preds[(preds["ticker"] == "BBB") & (preds["date"] == prices.index[579 - HORIZON])]
+    assert row["label"].notna().all()
+
+
+def test_live_since_is_recorded_once(prices, cfg, tmp_path):
+    run(prices.iloc[:580], cfg, tmp_path)
+    first = json.loads((tmp_path / "latest.json").read_text())["live_since"]
+    assert first == str(prices.index[579].date())
+    run(prices, cfg, tmp_path)
+    assert json.loads((tmp_path / "latest.json").read_text())["live_since"] == first

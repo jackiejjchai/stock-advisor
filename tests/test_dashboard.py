@@ -80,6 +80,41 @@ def test_scoreboard_tracks_top3_even_without_invest_calls():
     s = scoreboard(_preds(rows))
     assert s["n_invest"] == 0
     assert s["top3_hit"] == 1 / 3
-    assert abs(s["top3_vs_spy"] - (0.03 - 0.01 - 0.01) / 3) < 1e-12
-    assert len(s["cumulative"]) == 1 and abs(s["cumulative"][0]["value"] - 1 / 300) < 1e-12
+    assert abs(s["top3_typical"] - (0.03 - 0.01 - 0.01) / 3) < 1e-12
+    # two start days, each in its own slice of 20: average slice gained 2 * (1/300) / 20
+    assert len(s["cumulative"]) == 2 and abs(s["cumulative"][-1]["value"] - 2 / 300 / 20) < 1e-12
     assert s["cumulative"][0]["picks"] == ["T4", "T3", "T2"]
+
+
+def _graded_days(n_days, rel_for_day):
+    rows = []
+    for k, d in enumerate(pd.bdate_range("2024-01-01", periods=n_days)):
+        for i in range(4):
+            rel = rel_for_day(k) if i == 3 else -0.01
+            rows.append({"date": d, "ticker": f"T{i}", "proba": 0.4 + i * 0.01, "call": "Hold off",
+                         "fwd_rel_return": rel, "label": float(rel > 0)})
+    return _preds(rows)
+
+
+def test_cumulative_does_not_depend_on_start_day():
+    # one huge winner on day 0 only: a single "every 20th day" path would be dominated by it
+    s = scoreboard(_graded_days(40, lambda k: 3.0 if k == 0 else 0.01))
+    assert s["cumulative"][-1]["value"] < 0.2
+
+
+def test_typical_month_is_median_not_mean():
+    s = scoreboard(_graded_days(40, lambda k: 3.0 if k == 0 else 0.01))
+    assert abs(s["top3_typical"] - (0.01 - 0.01 - 0.01) / 3) < 1e-12
+
+
+def test_live_results_are_separated():
+    preds = _graded_days(40, lambda k: 0.01)
+    s = scoreboard(preds, live_since=str(preds["date"].unique()[29].date()))
+    assert s["n_live_graded"] == 10 * 4
+
+
+def test_tiny_weights_are_called_too_small():
+    from advisor.dashboard import _weight_bars
+    from advisor.signals import SIGNALS
+    html = _weight_bars({s: 0.01 for s in SIGNALS})
+    assert html.count("too small to matter") == len(SIGNALS)
