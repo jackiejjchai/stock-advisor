@@ -1,32 +1,59 @@
-"""Download daily adjusted close prices."""
+"""Download daily adjusted close prices, retrying tickers that fail."""
+import sys
+
 import pandas as pd
+
+MAX_RETRIES = 3
+MAX_MISSING_SHARE = 0.10  # more than this many tickers still missing = treat the run as failed
 
 
 class DataError(RuntimeError):
     pass
 
 
-def fetch_prices(tickers: list[str], years: float) -> pd.DataFrame:
+def _yf_download(tickers, **kw):
     import yfinance as yf
+    return yf.download(tickers, **kw)
 
-    period_days = int(years * 365.25)
-    end = pd.Timestamp.today().normalize() + pd.Timedelta(days=1)
-    start = end - pd.Timedelta(days=period_days)
-    try:
-        raw = yf.download(tickers, start=start.date().isoformat(), end=end.date().isoformat(),
-                          auto_adjust=True, progress=False, threads=True)
-    except Exception as e:  # network / API failure
-        raise DataError(f"price download failed: {e}") from e
+
+def _close(raw, tickers) -> pd.DataFrame:
     if raw is None or raw.empty:
-        raise DataError("price download returned no data")
+        return pd.DataFrame()
     close = raw["Close"]
     if isinstance(close, pd.Series):
         close = close.to_frame(tickers[0])
-    close = close.sort_index()
-    close.index = pd.to_datetime(close.index).tz_localize(None)
-    benchmark = tickers[-1]
-    if benchmark not in close.columns or close[benchmark].dropna().empty:
-        raise DataError(f"no data for benchmark {benchmark}")
-    # drop rows where the benchmark has no price (partial/holiday rows)
-    close = close[close[benchmark].notna()]
     return close
+
+
+def fetch_prices(tickers: list[str], years: float, download=_yf_download) -> pd.DataFrame:
+    """`tickers[-1]` is the benchmark. Returns wide adjusted closes, one column per ticker."""
+    end = pd.Timestamp.today().normalize() + pd.Timedelta(days=1)
+    start = end - pd.Timedelta(days=int(years * 365.25))
+    kw = dict(start=start.date().isoformat(), end=end.date().isoformat(),
+              auto_adjust=True, progress=False, threads=False)
+    frames, todo = [], list(tickers)
+    for _ in range(MAX_RETRIES):
+        try:
+            close = _close(download(todo, **kw), todo)
+        except Exception as e:  # network / API failure: retry the same set
+            print(f"warning: download attempt failed: {e}", file=sys.stderr)
+            continue
+        got = [t for t in close.columns if close[t].notna().any()]
+        if got:
+            frames.append(close[got])
+        todo = [t for t in todo if t not in got]
+        if not todo:
+            break
+
+    benchmark = tickers[-1]
+    if benchmark in todo:
+        raise DataError(f"no data for benchmark {benchmark}")
+    if len(todo) > MAX_MISSING_SHARE * len(tickers):
+        raise DataError(f"too many tickers failed to download: {todo}")
+    if todo:
+        print(f"warning: skipping tickers with no data: {todo}", file=sys.stderr)
+
+    close = pd.concat(frames, axis=1).sort_index()
+    close.index = pd.to_datetime(close.index).tz_localize(None)
+    # drop rows where the benchmark has no price (partial / holiday rows)
+    return close[close[benchmark].notna()]

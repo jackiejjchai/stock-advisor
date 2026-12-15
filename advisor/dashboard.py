@@ -26,9 +26,14 @@ def scoreboard(preds: pd.DataFrame) -> dict:
     g = preds[preds["label"].notna()].copy()
     out = {"n_graded": int(len(g)), "hit_rate_invest": None, "hit_rate_all": None,
            "n_invest": 0, "invest_vs_spy": None, "recent_hit_rate_invest": None,
-           "n_recent_invest": 0, "calibration": [], "cumulative": []}
+           "n_recent_invest": 0, "calibration": [], "cumulative": [], "skill": None,
+           "top3_hit": None, "top3_vs_spy": None}
     if g.empty:
         return out
+    # Skill vs a coin flip: 1 - (model log-loss / log-loss of always saying 50%). 0 = no skill.
+    pr = g["proba"].clip(1e-6, 1 - 1e-6)
+    logloss = -(g["label"] * np.log(pr) + (1 - g["label"]) * np.log(1 - pr)).mean()
+    out["skill"] = float(1 - logloss / np.log(2))
     inv = g[g["call"] == "Invest"]
     out["hit_rate_all"] = float(g["label"].mean())
     out["n_invest"] = int(len(inv))
@@ -48,14 +53,20 @@ def scoreboard(preds: pd.DataFrame) -> dict:
                                    "predicted": float(sel["proba"].mean()),
                                    "actual": float(sel["label"].mean())})
 
+    # The model's 3 highest-ranked stocks each day, before any risk rule. This shows
+    # whether its rankings carry any edge even on days it recommends nothing.
+    top3 = (g.sort_values(["date", "proba"], ascending=[True, False], kind="stable")
+            .groupby("date").head(3))
+    out["top3_hit"] = float(top3["label"].mean())
+    out["top3_vs_spy"] = float(top3["fwd_rel_return"].mean())
+
     # Non-overlapping monthly rebalance: every HORIZON-th graded day, hold that day's
-    # Invest picks (equal weight) for a month; a month with no picks = held the index (0).
+    # top 3 (equal weight) for a month and compound the extra return over the index.
     dates = sorted(g["date"].unique())[::HORIZON]
     level, series = 1.0, []
     for d in dates:
-        day = g[(g["date"] == d) & (g["call"] == "Invest")]
-        ex = float(day["fwd_rel_return"].mean()) if len(day) else 0.0
-        level *= 1 + ex
+        day = top3[top3["date"] == d]
+        level *= 1 + float(day["fwd_rel_return"].mean())
         series.append({"date": pd.Timestamp(d).date().isoformat(), "value": level - 1,
                        "picks": list(day["ticker"])})
     out["cumulative"] = series
@@ -216,20 +227,25 @@ def render(cfg: dict, prices: pd.DataFrame, state_dir: Path, out_path: Path) -> 
                 f'<div class="tvalue">{value}</div><div class="tnote">{note}</div></div>')
 
     cum = sb["cumulative"]
+    skill = sb["skill"]
+    verdict = "–" if skill is None else "No" if skill <= 0 else "Barely" if skill < 0.01 else "Yes"
     tiles = "".join([
+        tile("Better than a coin flip?", verdict,
+             f'skill score {_pct(skill, True, 2)} (0% = coin flip)'),
         tile("Invest calls that beat the index", _pct(sb["hit_rate_invest"]),
              f'{sb["n_invest"]:,} graded calls · a random stock: {_pct(sb["hit_rate_all"])}'),
         tile("Same, last 3 months", _pct(sb["recent_hit_rate_invest"]),
              f'{sb["n_recent_invest"]:,} calls — is it learning?'),
         tile("Average extra return per pick", _pct(sb["invest_vs_spy"], True, 1),
              "over one month, versus the index"),
-        tile("Picks vs index, rebalanced monthly", _pct(cum[-1]["value"], True) if cum else "–",
+        tile("Model's top 3 each day beat the index", _pct(sb["top3_hit"]),
+             f'average {_pct(sb["top3_vs_spy"], True, 1)} a month vs the index, before risk rules'),
+        tile("Top 3 vs index, rebalanced monthly", _pct(cum[-1]["value"], True) if cum else "–",
              f'over {len(cum)} months of replay + live calls'),
     ])
     cum_chart = _line_chart([(c["date"], c["value"]) for c in cum],
-                            title="Cumulative extra return of monthly picks vs the index",
-                            fmt="pct", extra_tip=[", ".join(c["picks"]) or "no picks — held index"
-                                                 for c in cum])
+                            title="Cumulative extra return of the model's monthly top 3 vs the index",
+                            fmt="pct", extra_tip=[", ".join(c["picks"]) for c in cum])
     cal_rows = "".join(
         f'<tr><td>{c["bucket"]}</td><td class="num">{c["n"]:,}</td>'
         f'<td class="num">{c["predicted"] * 100:.0f}%</td><td class="num">{c["actual"] * 100:.0f}%</td>'
@@ -340,7 +356,8 @@ PAGE = """<!DOCTYPE html>
 <section>
   <h2>Every stock, today</h2>
   <p class="lead">Confidence = the model's estimated chance the stock beats the index ({benchmark})
-  over the next month (20 trading days). The three signals that moved it most are shown.</p>
+  over the next month (20 trading days). Top reasons are the three signals that moved it most:
+  ▲ pushed it toward Invest, ▼ pushed it away.</p>
   <div class="tablewrap"><table>
     <thead><tr><th>Stock</th><th>Call</th><th class="num">Confidence</th><th>Top reasons</th>
     <th>Why this call</th><th>Last 6 months</th></tr></thead>
@@ -353,7 +370,8 @@ PAGE = """<!DOCTYPE html>
   These numbers come from {n_graded} graded calls, including a replay of the past 3 years
   where the model only saw data available on each day.</p>
   <div class="tiles">{tiles}</div>
-  <h4>Extra return from following the picks, versus just holding the index</h4>
+  <h4>If you had bought the model's top 3 each month (ignoring your risk rules): extra return
+  versus just holding the index</h4>
   {cum_chart}
   <details><summary>Is the confidence honest? (calibration)</summary>
   <p class="sub">If the model says 60%, about 60% of those calls should come true.</p>

@@ -60,3 +60,26 @@ def test_render_no_picks(prices, cfg, tmp_path):
     out = tmp_path / "index.html"
     render(cfg, prices, state, out)
     assert "No picks today" in out.read_text(encoding="utf-8")
+
+
+def test_scoreboard_skill_vs_coin_flip():
+    rows = [{"date": "2024-01-02", "ticker": f"T{i}", "proba": 0.8 if i % 2 else 0.2,
+             "call": "Hold off", "fwd_rel_return": 0.0, "label": float(i % 2)} for i in range(10)]
+    s = scoreboard(_preds(rows))
+    assert s["skill"] > 0  # confident and right: better than a coin flip
+    rows = [dict(r, label=1 - r["label"]) for r in rows]
+    assert scoreboard(_preds(rows))["skill"] < 0  # confident and wrong
+
+
+def test_scoreboard_tracks_top3_even_without_invest_calls():
+    rows = []
+    for d in ["2024-01-02", "2024-01-03"]:
+        for i in range(5):  # T4 has the highest proba and is the only winner
+            rows.append({"date": d, "ticker": f"T{i}", "proba": 0.40 + i * 0.01, "call": "Hold off",
+                         "fwd_rel_return": 0.03 if i == 4 else -0.01, "label": float(i == 4)})
+    s = scoreboard(_preds(rows))
+    assert s["n_invest"] == 0
+    assert s["top3_hit"] == 1 / 3
+    assert abs(s["top3_vs_spy"] - (0.03 - 0.01 - 0.01) / 3) < 1e-12
+    assert len(s["cumulative"]) == 1 and abs(s["cumulative"][0]["value"] - 1 / 300) < 1e-12
+    assert s["cumulative"][0]["picks"] == ["T4", "T3", "T2"]

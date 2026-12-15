@@ -17,6 +17,7 @@ from advisor.signals import MIN_HISTORY, SIGNALS, compute_signals
 
 HORIZON = 20          # trading days (~1 month)
 BACKFILL_DAYS = 756   # ~3 years of replay on first run
+LEARNING_RATE = 0.005  # slow: faster rates chased last month's winners and were overconfident
 PRED_COLS = ["date", "ticker", *SIGNALS, "vol_63", "proba", "call", "reason",
              "outcome_date", "fwd_rel_return", "label"]
 
@@ -28,7 +29,7 @@ def _load(state_dir: Path):
     else:
         preds = pd.DataFrame(columns=PRED_COLS)
     mf = state_dir / "model.json"
-    model = OnlineLogit.from_dict(json.loads(mf.read_text())) if mf.exists() else OnlineLogit(len(SIGNALS))
+    model = OnlineLogit.from_dict(json.loads(mf.read_text())) if mf.exists() else OnlineLogit(len(SIGNALS), lr0=LEARNING_RATE)
     wf = state_dir / "weights_history.csv"
     weights = pd.read_csv(wf) if wf.exists() else pd.DataFrame(
         columns=["date", "n_graded", "bias", *SIGNALS])

@@ -77,3 +77,9 @@ def test_missing_ticker_days(prices, cfg, tmp_path):
     assert preds["proba"].notna().all()
     day = p.index[355]
     assert "AAA" not in set(preds.loc[preds["date"] == day, "ticker"])
+
+
+def test_pipeline_uses_slow_learning_rate(prices, cfg, tmp_path):
+    from advisor.pipeline import LEARNING_RATE
+    run(prices, cfg, tmp_path)
+    assert json.loads((tmp_path / "model.json").read_text())["lr0"] == LEARNING_RATE == 0.005
